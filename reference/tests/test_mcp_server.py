@@ -278,6 +278,32 @@ class TestFindingMatches(unittest.TestCase):
             mcp_server._finding_matches(self.state, "0/util.h", "0/util.h")
         )
 
+    def test_absolute_stored_path_keeps_suffix_matching(self):
+        (self.state.repo / "0").mkdir()
+        (self.state.repo / "0" / "util.h").symlink_to("nonexistent")
+        # Historical/absolute stored paths keep component-aligned suffix matching
+        # even when the query path exists as a dangling symlink or regular file.
+        self.assertTrue(
+            mcp_server._finding_matches(self.state, "/old/root/0/util.h", "0/util.h")
+        )
+        self.assertTrue(
+            mcp_server._finding_matches(self.state, "C:\\old\\root\\0\\util.h", "0/util.h")
+        )
+        self.assertTrue(
+            mcp_server._finding_matches(self.state, "/old/root/foo/util.h", "foo/util.h")
+        )
+        # Non-matching directories still do not cross-match.
+        self.assertFalse(
+            mcp_server._finding_matches(self.state, "/old/root/bar/util.h", "foo/util.h")
+        )
+        self.assertFalse(
+            mcp_server._finding_matches(self.state, "/old/root/0/other.h", "0/util.h")
+        )
+        # Canonical relative stored paths still enforce exact-only on dangling symlinks.
+        self.assertFalse(
+            mcp_server._finding_matches(self.state, "util.h", "0/util.h")
+        )
+
     def test_empty_sides_never_match(self):
         self.assertFalse(mcp_server._finding_matches(self.state, "", "foo/util.h"))
         self.assertFalse(mcp_server._finding_matches(self.state, "foo/util.h", ""))
@@ -502,6 +528,36 @@ class TestGateVerdicts(unittest.TestCase):
                 out = mcp_server.check_change(self.state, diff=combined)
                 self.assertEqual(out["verdict"], "BLOCK", out["reasons"])
                 self.assertEqual(out["findings"][0]["relationship"], "direct")
+
+    def test_absolute_stored_path_blocks_on_dangling_symlink_query(self):
+        # An absolute stored path must keep suffix matching against a dangling
+        # symlink query so a confirmed finding still BLOCKs rather than PASSing.
+        (self.repo / "0").mkdir()
+        (self.repo / "0" / "app.py").symlink_to("nonexistent")
+        write_findings(
+            self.state.db_path,
+            str(self.repo),
+            [{
+                "title": "HIGH issue in /old/root/0/app.py",
+                "description": "test finding",
+                "severity": "HIGH",
+                "filepath": "/old/root/0/app.py",
+                "line_numbers": [1],
+            }],
+            run_id="run-t",
+            status="dynamic_confirmed",
+        )
+        diff_symlink = (
+            "diff --git a/0/app.py b/0/app.py\n"
+            "new file mode 120000\n"
+            "--- /dev/null\n"
+            "+++ b/0/app.py\n"
+            "@@ -0,0 +1 @@\n"
+            "+nonexistent\n"
+        )
+        out = mcp_server.check_change(self.state, diff=diff_symlink)
+        self.assertEqual(out["verdict"], "BLOCK", out["reasons"])
+        self.assertEqual(out["findings"][0]["relationship"], "direct")
 
     def test_finding_from_a_scan_of_the_edited_file_keeps_its_lines(self):
         """The scan already read the edited file, so its line numbers are the new ones:

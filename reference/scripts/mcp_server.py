@@ -923,23 +923,28 @@ def _paths_match(a: str, b: str) -> bool:
 
 def _finding_matches(state, stored: str, query: str) -> bool:
     """Strict matching for the gate layer. Findings store canonical
-    root-relative paths, so when `query` names an existing path in the repo
-    (including non-file entries such as broken symlinks) both sides are
-    canonical and only exact equality is a match — otherwise duplicate
-    basenames cross-match (an edit to foo/util.h gets BLOCKed by findings on
-    bar/util.h; ubiquitous in C/C++ trees) and a non-file suffix entry can
-    shadow a real file. Component-aligned suffix matching (_paths_match)
-    stays as the fallback for absolute, historical, or deleted paths, where
-    exactness is unknowable."""
-    s = str(stored or "").replace("\\", "/").strip("/")
+    root-relative paths, so when `stored` is repo-relative and `query` names
+    an existing path in the repo (including non-file entries such as broken
+    symlinks) both sides are canonical and only exact equality is a match —
+    otherwise duplicate basenames cross-match (an edit to foo/util.h gets
+    BLOCKed by findings on bar/util.h; ubiquitous in C/C++ trees) and a
+    non-file suffix entry can shadow a real file. Component-aligned suffix
+    matching (_paths_match) stays as the fallback for absolute, historical,
+    or deleted paths, where exactness is unknowable."""
+    raw_stored = str(stored or "").replace("\\", "/")
+    stored_is_abs = raw_stored.startswith("/") or (
+        len(raw_stored) >= 3 and raw_stored[0].isalpha() and raw_stored[1:3] == ":/"
+    )
+    s = raw_stored.strip("/")
     q = str(query or "").replace("\\", "/").strip("/")
     if not s or not q:
         return False
-    try:
-        if os.path.lexists(state.repo / q):
-            return s == q
-    except OSError:
-        pass
+    if not stored_is_abs:
+        try:
+            if os.path.lexists(state.repo / q):
+                return s == q
+        except OSError:
+            pass
     return _paths_match(s, q)
 
 
