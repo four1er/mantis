@@ -22,7 +22,7 @@ import json
 import uuid
 import re
 from contextlib import contextmanager
-from typing import Optional, List, Dict, Any, Union, Sequence
+from typing import Optional, List, Dict, Any, Union, Sequence, Set, Tuple
 import yaml
 
 from core.paths import resolve_db_path
@@ -3971,22 +3971,32 @@ def _okf_slug(concept_id: str) -> str:
     a containment check layered on top of attacker-chosen path structure), credentials
     and terminal control sequences are scrubbed via sanitize_egress_text(), each path
     segment is independently slugified, every '..', '.', empty and absolute-root
-    segment is dropped, and a short deterministic SHA-256 hash of the normalized
-    concept_id is appended to the leaf segment. This ensures injectivity across
-    distinct concepts (including those differing only by a scrubbed credential),
-    prevents raw credentials from landing in filenames, keeps index.md links aligned
-    with files written on disk, prevents collisions between files and directories
-    during export/import, and preserves the bundle's legitimate directory layout.
+    segment is dropped, and a short deterministic SHA-256 hash of the scrubbed,
+    normalized concept_id is appended to the leaf segment. Hashing the scrubbed
+    form avoids exposing an offline-guessable digest of weak credentials (such as
+    URL passwords) in exported filenames; collisions between concepts that differ
+    only by a scrubbed credential are disambiguated deterministically by
+    export_okf_bundle(). This prevents raw credentials from landing in filenames,
+    keeps index.md links aligned with files written on disk, prevents collisions
+    between files and directories during export/import, and preserves the bundle's
+    legitimate directory layout.
     """
     from core.llm_gateway import sanitize_egress_text
 
     orig = str(concept_id or "concept")
-    raw = orig.replace("\\", "/")
-    if raw.endswith(".md"):
-        raw = raw[: -len(".md")]
-    raw = raw.removeprefix("workspace/kb/")
+    # Strip .md and scrub before rewriting backslashes to slashes so OSC
+    # terminators (\x1b\\) and escaped newlines (\\n in PEM blocks) still match
+    # sanitize_egress_text(); scrub again after backslash rewrite so
+    # backslash-written URLs with credentials stay redacted before hashing.
+    slug_src = orig[: -len(".md")] if orig.endswith(".md") else orig
+    slug_src = (
+        sanitize_egress_text(slug_src)
+        .replace("\\", "/")
+        .removeprefix("workspace/kb/")
+    )
+    scrubbed = sanitize_egress_text(slug_src)
 
-    h = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    h = hashlib.sha256(scrubbed.encode("utf-8")).hexdigest()[:8]
 
     def _build(text: str) -> str:
         segments = []
@@ -4000,18 +4010,7 @@ def _okf_slug(concept_id: str) -> str:
         segments[-1] = f"{segments[-1]}-{h}"
         return "/".join(segments) + ".md"
 
-    # Strip .md and scrub before rewriting backslashes to slashes so OSC
-    # terminators (\x1b\\) and escaped newlines (\\n in PEM blocks) still match
-    # sanitize_egress_text(); keep the scrub before _build so backslash-written
-    # URLs with credentials stay redacted.
-    slug_src = orig[:-len(".md")] if orig.endswith(".md") else orig
-    slug_src = (
-        sanitize_egress_text(slug_src)
-        .replace("\\", "/")
-        .removeprefix("workspace/kb/")
-    )
-
-    rel_file = _build(sanitize_egress_text(slug_src))
+    rel_file = _build(scrubbed)
     # Re-scrub if slugification or appending `-{h}` formed a pattern that
     # sanitize_egress_text() would later rewrite when sanitizing index.md.
     for _ in range(2):
@@ -4042,6 +4041,30 @@ def export_okf_bundle(db_path: str, output_dir: str, run_id: Optional[str] = Non
     out_root_path = Path(out_root)
     exported_files = []
 
+    # Assign each concept a unique relative path once in concept order so
+    # concepts that collide after credential scrubbing do not overwrite each
+    # other or emit duplicate index.md links, without deriving from raw secrets.
+    base_slugs = [_okf_slug(c.get("concept_id")) for c in concepts]
+    reserved_slugs = set(base_slugs)
+    used_slugs: Set[str] = set()
+    concept_files: List[Tuple[Dict[str, Any], str]] = []
+    for c, base in zip(concepts, base_slugs):
+        rel_file = base
+        if rel_file in used_slugs:
+            stem = base.removesuffix(".md")
+            fallback_stem = f"concept-{stem.rsplit('-', 1)[-1]}"
+            n = 2
+            while True:
+                candidate = f"{stem}-{n}.md"
+                if sanitize_egress_text(candidate) != candidate:
+                    candidate = f"{fallback_stem}-{n}.md"
+                if candidate not in used_slugs and candidate not in reserved_slugs:
+                    rel_file = candidate
+                    break
+                n += 1
+        used_slugs.add(rel_file)
+        concept_files.append((c, rel_file))
+
     # Write root index.md catalog
     index_path = os.path.join(out_root, "index.md")
     valid_index, _ = validate_data_path(index_path, anchor=out_root_path)
@@ -4056,14 +4079,13 @@ def export_okf_bundle(db_path: str, output_dir: str, run_id: Optional[str] = Non
             ""
         ]
 
-        by_type: Dict[str, List[Dict[str, Any]]] = {}
-        for c in concepts:
-            by_type.setdefault(c.get("type", "General"), []).append(c)
+        by_type: Dict[str, List[Tuple[Dict[str, Any], str]]] = {}
+        for c, rel_file in concept_files:
+            by_type.setdefault(c.get("type", "General"), []).append((c, rel_file))
 
         for c_type, items in by_type.items():
             index_lines.append(f"## {safe_markdown_span(c_type)}")
-            for item in items:
-                rel_file = _okf_slug(item.get("concept_id"))
+            for item, rel_file in items:
                 desc = item.get("description") or item.get("title")
                 index_lines.append(
                     f"* [{safe_markdown_span(item.get('title'))}]({rel_file}) - {safe_markdown_span(desc)}"
@@ -4074,8 +4096,7 @@ def export_okf_bundle(db_path: str, output_dir: str, run_id: Optional[str] = Non
             f.write(sanitize_egress_text("\n".join(index_lines)))
         exported_files.append(index_path)
 
-    for c in concepts:
-        rel_file = _okf_slug(c.get("concept_id"))
+    for c, rel_file in concept_files:
         full_dest = os.path.join(out_root, rel_file)
 
         valid_dest, _ = validate_data_path(full_dest, anchor=out_root_path)

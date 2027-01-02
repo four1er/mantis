@@ -2965,18 +2965,24 @@ class TestThirdRoundAuditRegressions(unittest.TestCase):
         self.assertEqual(len(concept_rel_files), len(concepts), sorted(concept_rel_files))
 
         # Raw credentials must never appear in any exported path or in index.md.
+        self.assertEqual(_okf_slug(f"entities/{aws_key_a}"), _okf_slug(f"entities/{aws_key_b}"))
         index_text = (out_real / "index.md").read_text(encoding="utf-8")
         for secret in (aws_key_a, aws_key_b):
             self.assertNotIn(secret, index_text)
             for rel_path in rel_exported:
                 self.assertNotIn(secret, rel_path, f"Raw credential leaked into filename: {rel_path}")
 
-        # Every link in index.md must resolve to an exported file on disk.
-        linked = re.findall(r"^\* \[[^\]]+\]\(([^)]+)\)", index_text, flags=re.MULTILINE)
+        # Every link in index.md must resolve to its own exported file on disk with matching body.
+        linked_entries = re.findall(r"^\* \[([^\]]+)\]\(([^)]+)\)", index_text, flags=re.MULTILINE)
+        linked = [rel for _, rel in linked_entries]
         self.assertEqual(len(linked), len(concepts), index_text)
         self.assertEqual(set(linked), concept_rel_files)
-        for rel_link in linked:
-            self.assertTrue((out_real / rel_link).is_file(), f"Broken index.md link: {rel_link}")
+        by_title = {title: rel for title, rel in linked_entries}
+        for c in concepts:
+            rel_link = by_title[c["title"]]
+            target_path = out_real / rel_link
+            self.assertTrue(target_path.is_file(), f"Broken index.md link: {rel_link}")
+            self.assertIn(c["body_markdown"], target_path.read_text(encoding="utf-8"))
 
         # Normal concept_ids keep their exact existing filename for round-trip compatibility.
         expected_normal_hash = hashlib.sha256(b"entities/crypto_vault").hexdigest()[:8]
@@ -3039,29 +3045,45 @@ class TestThirdRoundAuditRegressions(unittest.TestCase):
         concept_rel_files = rel_exported - {"index.md"}
         self.assertEqual(len(concept_rel_files), len(concepts), sorted(concept_rel_files))
 
-        # Hashes remain computed from the normalized, unscrubbed raw concept_id.
-        def _expected_hash(cid: str) -> str:
+        # Hashes are computed from the scrubbed, normalized concept_id so raw
+        # secrets cannot be guessed offline from the 8-hex filename suffix.
+        def _raw_hash(cid: str) -> str:
             raw = cid.replace("\\", "/")
             if raw.endswith(".md"):
                 raw = raw[: -len(".md")]
             raw = raw.removeprefix("workspace/kb/")
             return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
 
+        def _scrubbed_hash(cid: str) -> str:
+            slug_src = cid[: -len(".md")] if cid.endswith(".md") else cid
+            slug_src = (
+                sanitize_egress_text(slug_src)
+                .replace("\\", "/")
+                .removeprefix("workspace/kb/")
+            )
+            return hashlib.sha256(sanitize_egress_text(slug_src).encode("utf-8")).hexdigest()[:8]
+
         osc_slug = _okf_slug(osc_ghp_id)
         pem_slug = _okf_slug(pem_id)
         pem_md_slug = _okf_slug(pem_md_id)
         ya29_slug = _okf_slug(ya29_id)
+        bs_url_slug = _okf_slug(backslash_url_id)
 
-        self.assertTrue(osc_slug.endswith(f"-{_expected_hash(osc_ghp_id)}.md"), osc_slug)
+        self.assertTrue(osc_slug.endswith(f"-{_scrubbed_hash(osc_ghp_id)}.md"), osc_slug)
+        self.assertFalse(osc_slug.endswith(f"-{_raw_hash(osc_ghp_id)}.md"), osc_slug)
         self.assertNotIn(ghp_tail, osc_slug)
         self.assertNotIn("hp_", osc_slug)
 
         self.assertEqual(pem_md_slug, pem_slug)
-        self.assertTrue(pem_slug.endswith(f"-{_expected_hash(pem_id)}.md"), pem_slug)
+        self.assertTrue(pem_slug.endswith(f"-{_scrubbed_hash(pem_id)}.md"), pem_slug)
+        self.assertFalse(pem_slug.endswith(f"-{_raw_hash(pem_id)}.md"), pem_slug)
         self.assertNotIn(pem_body, pem_slug)
         self.assertNotIn("BEGIN-PRIVATE-KEY", pem_slug)
 
-        self.assertEqual(ya29_slug, f"concept-{_expected_hash(ya29_id)}.md")
+        self.assertTrue(bs_url_slug.endswith(f"-{_scrubbed_hash(backslash_url_id)}.md"), bs_url_slug)
+        self.assertFalse(bs_url_slug.endswith(f"-{_raw_hash(backslash_url_id)}.md"), bs_url_slug)
+
+        self.assertEqual(ya29_slug, f"concept-{_scrubbed_hash(ya29_id)}.md")
 
         index_text = (out_real / "index.md").read_text(encoding="utf-8")
         for leaked in (ghp_tail, pem_body, "ya29.", url_secret):
@@ -3077,6 +3099,127 @@ class TestThirdRoundAuditRegressions(unittest.TestCase):
         self.assertEqual(set(linked), concept_rel_files)
         for rel_link in linked:
             self.assertTrue((out_real / rel_link).is_file(), f"Broken index.md link: {rel_link}")
+
+    def test_okf_slug_hashes_scrubbed_id_and_disambiguates_bundle_collisions(self):
+        """Weak URL passwords must not influence the slug hash, and colliding exports stay distinct (#279)."""
+        import hashlib
+        from unittest.mock import patch
+        from core.database import _okf_slug, export_okf_bundle, init_db, record_okf_concept
+        from core.llm_gateway import sanitize_egress_text
+
+        url_id_a = "entities/https://user:weakpass1@example.com/path"
+        url_id_b = "entities/https://user:weakpass2@example.com/path"
+        bs_url_id_a = r"entities\https:\\user:weakpass1@example.com\path"
+        bs_url_id_b = r"entities\https:\\user:weakpass2@example.com\path"
+
+        slug_a = _okf_slug(url_id_a)
+        slug_b = _okf_slug(url_id_b)
+        self.assertEqual(slug_a, slug_b)
+        self.assertEqual(_okf_slug(bs_url_id_a), slug_a)
+        self.assertEqual(_okf_slug(bs_url_id_b), slug_a)
+
+        raw_hash_a = hashlib.sha256(url_id_a.encode("utf-8")).hexdigest()[:8]
+        raw_hash_b = hashlib.sha256(url_id_b.encode("utf-8")).hexdigest()[:8]
+        scrubbed_hash = hashlib.sha256(
+            b"entities/https://user:[REDACTED_URL_PASSWORD]@example.com/path"
+        ).hexdigest()[:8]
+        self.assertFalse(slug_a.endswith(f"-{raw_hash_a}.md"), slug_a)
+        self.assertFalse(slug_b.endswith(f"-{raw_hash_b}.md"), slug_b)
+        self.assertTrue(slug_a.endswith(f"-{scrubbed_hash}.md"), slug_a)
+
+        # Colliding concepts (credential-differing URLs and a pair whose "-2" suffix
+        # lengthens a near-match into an Anthropic key pattern) must export as distinct,
+        # egress-stable files without overwriting each other or duplicating index links.
+        db_path = str(self.tmp_path / "okf_collisions.db")
+        init_db(db_path)
+        concepts = [
+            {
+                "concept_id": url_id_a,
+                "type": "Component Entity",
+                "title": "URL Password 1",
+                "body_markdown": "Body URL One",
+            },
+            {
+                "concept_id": url_id_b,
+                "type": "Component Entity",
+                "title": "URL Password 2",
+                "body_markdown": "Body URL Two",
+            },
+            {
+                # 9 chars + "-" + 8 hex = 18 chars (< 20), so base slug is stable,
+                # while appending "-2" reaches 20 chars and triggers sk-ant- scrubbing.
+                "concept_id": "entities/sk-ant-123456789",
+                "type": "Component Entity",
+                "title": "Near Token 1",
+                "body_markdown": "Body Near One",
+            },
+            {
+                "concept_id": "entities/sk-ant-123456789.md",
+                "type": "Component Entity",
+                "title": "Near Token 2",
+                "body_markdown": "Body Near Two",
+            },
+        ]
+        for c in concepts:
+            record_okf_concept(db_path, "r_col", c)
+
+        out_dir = self.tmp_path / "bundle_collisions"
+        exported = export_okf_bundle(db_path, str(out_dir))
+        out_real = out_dir.resolve()
+        rel_exported = {
+            os.path.relpath(f, str(out_real)).replace("\\", "/") for f in exported
+        }
+        concept_rel_files = rel_exported - {"index.md"}
+        self.assertEqual(len(concept_rel_files), len(concepts), sorted(concept_rel_files))
+
+        index_text = (out_real / "index.md").read_text(encoding="utf-8")
+        for secret in ("weakpass1", "weakpass2"):
+            self.assertNotIn(secret, index_text)
+            for rel_path in rel_exported:
+                self.assertNotIn(secret, rel_path)
+
+        linked_entries = re.findall(r"^\* \[([^\]]+)\]\(([^)]+)\)", index_text, flags=re.MULTILINE)
+        self.assertEqual(len(linked_entries), len(concepts), index_text)
+        by_title = {title: rel for title, rel in linked_entries}
+        self.assertEqual(set(by_title.values()), concept_rel_files)
+        self.assertEqual(by_title["URL Password 1"], slug_a)
+        self.assertEqual(by_title["URL Password 2"], f"{slug_a.removesuffix('.md')}-2.md")
+        for c in concepts:
+            rel_link = by_title[c["title"]]
+            self.assertEqual(sanitize_egress_text(rel_link), rel_link)
+            target_path = out_real / rel_link
+            self.assertTrue(target_path.is_file(), f"Broken index.md link: {rel_link}")
+            self.assertIn(c["body_markdown"], target_path.read_text(encoding="utf-8"))
+
+        # Disambiguated suffixes must never collide with another concept's natural slug.
+        db_nat = str(self.tmp_path / "okf_natural_collision.db")
+        init_db(db_nat)
+        nat_concepts = [
+            {"concept_id": "entities/c1", "type": "Entity", "title": "First", "body_markdown": "Body 1"},
+            {"concept_id": "entities/c2", "type": "Entity", "title": "Second", "body_markdown": "Body 2"},
+            {"concept_id": "entities/c3", "type": "Entity", "title": "Third", "body_markdown": "Body 3"},
+        ]
+        for c in nat_concepts:
+            record_okf_concept(db_nat, "r_nat", c)
+
+        out_nat = self.tmp_path / "bundle_nat"
+        with patch(
+            "core.database._okf_slug",
+            side_effect=[
+                "entities/dup-12345678.md",
+                "entities/dup-12345678.md",
+                "entities/dup-12345678-2.md",
+            ],
+        ):
+            export_okf_bundle(db_nat, str(out_nat))
+
+        nat_index = (out_nat / "index.md").read_text(encoding="utf-8")
+        nat_by_title = dict(re.findall(r"^\* \[([^\]]+)\]\(([^)]+)\)", nat_index, flags=re.MULTILINE))
+        self.assertEqual(nat_by_title["First"], "entities/dup-12345678.md")
+        self.assertEqual(nat_by_title["Second"], "entities/dup-12345678-3.md")
+        self.assertEqual(nat_by_title["Third"], "entities/dup-12345678-2.md")
+        for c in nat_concepts:
+            self.assertIn(c["body_markdown"], (out_nat / nat_by_title[c["title"]]).read_text(encoding="utf-8"))
 
     # --- 6. Seed-prompt format-spec DoS -------------------------------------------
 
